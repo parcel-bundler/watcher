@@ -12,6 +12,7 @@
 # include <sys/stat.h>
 #endif
 #include <dirent.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <fcntl.h>
 
@@ -48,7 +49,14 @@ void iterateDir(WatcherRef watcher, const std::shared_ptr <DirTree> tree, const 
             if (!watcher->isIgnored(fullPath)) {
                 struct stat attrib;
                 fstatat(new_fd, ent->d_name, &attrib, AT_SYMLINK_NOFOLLOW);
-                bool isDir = ent->d_type == DT_DIR;
+#ifdef DT_DIR
+                // d_type is an extension; some filesystems report DT_UNKNOWN
+                // and some systems (AIX) have no d_type at all.
+                bool isDir = ent->d_type == DT_DIR ||
+                             (ent->d_type == DT_UNKNOWN && S_ISDIR(attrib.st_mode));
+#else
+                bool isDir = S_ISDIR(attrib.st_mode);
+#endif
 
                 if (isDir) {
                     iterateDir(watcher, tree, ent->d_name, new_fd, fullPath);
