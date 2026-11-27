@@ -40,6 +40,41 @@ BSER readBSER(T &&do_read) {
   return BSER(oss);
 }
 
+namespace {
+
+// Owns the stream returned by popen() so that pclose() runs on every path,
+// including when decoding throws. Skipping pclose() leaves the shell process
+// unreaped (a zombie) and leaks the pipe descriptor.
+class PipeStream {
+public:
+  explicit PipeStream(FILE *fp) : m_fp(fp) {}
+  ~PipeStream() {
+    close();
+  }
+
+  PipeStream(const PipeStream &) = delete;
+  PipeStream &operator=(const PipeStream &) = delete;
+
+  FILE *get() {
+    return m_fp;
+  }
+
+  int close() {
+    if (m_fp == nullptr) {
+      return 0;
+    }
+
+    int status = pclose(m_fp);
+    m_fp = nullptr;
+    return status;
+  }
+
+private:
+  FILE *m_fp;
+};
+
+} // namespace
+
 std::string getSockPath() {
   auto var = getenv("WATCHMAN_SOCK");
   if (var && *var) {
@@ -55,11 +90,16 @@ std::string getSockPath() {
     throw std::runtime_error("Failed to execute watchman");
   }
 
-  BSER b = readBSER([fp] (char *buf, size_t len) {
-    return fread(buf, sizeof(char), len, fp);
+  // pclose() waits for the shell started by popen(). If it is skipped (e.g.
+  // BSER decoding below throws), the shell is never reaped and stays around
+  // as a zombie while pipe descriptor leaks.
+  PipeStream pipe(fp);
+
+  BSER b = readBSER([&pipe] (char *buf, size_t len) {
+    return fread(buf, sizeof(char), len, pipe.get());
   });
 
-  pclose(fp);
+  pipe.close();
 
   auto objValue = b.objectValue();
   auto foundSockname = objValue.find("sockname");
