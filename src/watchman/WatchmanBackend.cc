@@ -27,6 +27,11 @@ BSER readBSER(T &&do_read) {
     // Start by reading a minimal amount of data in order to decode the length.
     // After that, attempt to read the remaining length, up to the buffer size.
     r = do_read(buffer, len == -1 ? 20 : (len < 256 ? len : 256));
+    if (r == 0) {
+      // The stream ended before the header or payload was complete. Without
+      // this check `len` never decreases and the loop spins forever.
+      throw std::runtime_error("Invalid BSER");
+    }
     oss << std::string(buffer, r);
 
     if (len == -1) {
