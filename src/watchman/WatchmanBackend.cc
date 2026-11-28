@@ -91,14 +91,16 @@ std::string getSockPath() {
 #else
   FILE *fp = popen("watchman --output-encoding=bser get-sockname 2>/dev/null", "r");
 #endif
+  // pclose() waits for the shell started by popen(). If it is skipped (e.g.
+  // because BSER decoding below throws, or because the check below throws on a
+  // stale errno while popen() succeeded), the shell is never reaped and stays
+  // around as a zombie while its pipe descriptor leaks. Own the stream before
+  // the check so no throwing path can leak it.
+  PipeStream pipe(fp);
+
   if (fp == NULL || errno == ECHILD) {
     throw std::runtime_error("Failed to execute watchman");
   }
-
-  // pclose() waits for the shell started by popen(). If it is skipped (e.g.
-  // BSER decoding below throws), the shell is never reaped and stays around
-  // as a zombie while pipe descriptor leaks.
-  PipeStream pipe(fp);
 
   BSER b = readBSER([&pipe] (char *buf, size_t len) {
     return fread(buf, sizeof(char), len, pipe.get());
