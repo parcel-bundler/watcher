@@ -27,6 +27,11 @@ BSER readBSER(T &&do_read) {
     // Start by reading a minimal amount of data in order to decode the length.
     // After that, attempt to read the remaining length, up to the buffer size.
     r = do_read(buffer, len == -1 ? 20 : (len < 256 ? len : 256));
+    if (r == 0) {
+      // The stream ended before the header or payload was complete. Without
+      // this check `len` never decreases and the loop spins forever.
+      throw std::runtime_error("Invalid BSER");
+    }
     oss << std::string(buffer, r);
 
     if (len == -1) {
@@ -40,6 +45,41 @@ BSER readBSER(T &&do_read) {
   return BSER(oss);
 }
 
+namespace {
+
+// Owns the stream returned by popen() so that pclose() runs on every path,
+// including when decoding throws. Skipping pclose() leaves the shell process
+// unreaped (a zombie) and leaks the pipe descriptor.
+class PipeStream {
+public:
+  explicit PipeStream(FILE *fp) : m_fp(fp) {}
+  ~PipeStream() {
+    close();
+  }
+
+  PipeStream(const PipeStream &) = delete;
+  PipeStream &operator=(const PipeStream &) = delete;
+
+  FILE *get() {
+    return m_fp;
+  }
+
+  int close() {
+    if (m_fp == nullptr) {
+      return 0;
+    }
+
+    int status = pclose(m_fp);
+    m_fp = nullptr;
+    return status;
+  }
+
+private:
+  FILE *m_fp;
+};
+
+} // namespace
+
 std::string getSockPath() {
   auto var = getenv("WATCHMAN_SOCK");
   if (var && *var) {
@@ -51,15 +91,22 @@ std::string getSockPath() {
 #else
   FILE *fp = popen("watchman --output-encoding=bser get-sockname 2>/dev/null", "r");
 #endif
+  // pclose() waits for the shell started by popen(). If it is skipped (e.g.
+  // because BSER decoding below throws, or because the check below throws on a
+  // stale errno while popen() succeeded), the shell is never reaped and stays
+  // around as a zombie while its pipe descriptor leaks. Own the stream before
+  // the check so no throwing path can leak it.
+  PipeStream pipe(fp);
+
   if (fp == NULL || errno == ECHILD) {
     throw std::runtime_error("Failed to execute watchman");
   }
 
-  BSER b = readBSER([fp] (char *buf, size_t len) {
-    return fread(buf, sizeof(char), len, fp);
+  BSER b = readBSER([&pipe] (char *buf, size_t len) {
+    return fread(buf, sizeof(char), len, pipe.get());
   });
 
-  pclose(fp);
+  pipe.close();
 
   auto objValue = b.objectValue();
   auto foundSockname = objValue.find("sockname");
