@@ -856,6 +856,78 @@ describe('watcher', () => {
 
             await worker.terminate();
           });
+
+          it('should not abort when a worker terminates with in-flight work', async function () {
+            this.timeout(15000);
+            let dir = path.join(
+              fs.realpathSync(require('os').tmpdir()),
+              Math.random().toString(31).slice(2),
+            );
+            let snap = path.join(
+              fs.realpathSync(require('os').tmpdir()),
+              `snap-${Math.random().toString(31).slice(2)}.txt`,
+            );
+            let snapOut = path.join(
+              fs.realpathSync(require('os').tmpdir()),
+              `snap-out-${Math.random().toString(31).slice(2)}.txt`,
+            );
+            await fs.mkdirp(dir);
+
+            try {
+              await watcher.writeSnapshot(dir, snap, {backend});
+              for (let i = 0; i < 50; i++) {
+                await fs.writeFile(path.join(dir, `file-${i}.txt`), 'hello');
+              }
+
+              const runAndTerminate = async (script) => {
+                let worker = new Worker(script, {
+                  eval: true,
+                  workerData: {
+                    dir,
+                    snap,
+                    snapOut,
+                    backend,
+                    modulePath: require.resolve('../'),
+                  },
+                });
+                await new Promise((resolve, reject) => {
+                  worker.once('message', resolve);
+                  worker.once('error', reject);
+                });
+                await worker.terminate();
+              };
+
+              for (let i = 0; i < 5; i++) {
+                await runAndTerminate(`
+                  const {parentPort, workerData} = require('worker_threads');
+                  const watcher = require(workerData.modulePath);
+                  watcher.writeSnapshot(workerData.dir, workerData.snapOut, {backend: workerData.backend});
+                  parentPort.postMessage('queued');
+                `);
+
+                await runAndTerminate(`
+                  const {parentPort, workerData} = require('worker_threads');
+                  const watcher = require(workerData.modulePath);
+                  watcher.getEventsSince(workerData.dir, workerData.snap, {backend: workerData.backend});
+                  parentPort.postMessage('queued');
+                `);
+
+                await runAndTerminate(`
+                  const {parentPort, workerData} = require('worker_threads');
+                  const watcher = require(workerData.modulePath);
+                  (async () => {
+                    const sub = await watcher.subscribe(workerData.dir, () => {}, {backend: workerData.backend});
+                    sub.unsubscribe();
+                    parentPort.postMessage('queued');
+                  })();
+                `);
+              }
+            } finally {
+              await fs.remove(dir);
+              await fs.remove(snap);
+              await fs.remove(snapOut);
+            }
+          });
         });
       }
 
