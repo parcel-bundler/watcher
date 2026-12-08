@@ -121,14 +121,29 @@ private:
     }
   }
 
-  Value getResult() override {
+  napi_status getResult(napi_value *result) override {
     std::vector<Event> events = watcher->mEvents.getEvents();
-    Array eventsArray = Array::New(env, events.size());
+    napi_value eventsArray = nullptr;
+    napi_status status = napi_create_array_with_length(env, events.size(), &eventsArray);
+    if (status != napi_ok) {
+      return status;
+    }
+
     uint32_t i = 0;
     for (auto it = events.begin(); it != events.end(); it++) {
-      eventsArray.Set(i++, it->toJS(env));
+      napi_value item = nullptr;
+      status = it->toJS(env, &item);
+      if (status != napi_ok) {
+        return status;
+      }
+      status = napi_set_element(env, eventsArray, i++, item);
+      if (status != napi_ok) {
+        return status;
+      }
     }
-    return eventsArray;
+
+    *result = eventsArray;
+    return napi_ok;
   }
 };
 

@@ -25,6 +25,39 @@ struct Event {
     res.Set(String::New(env, "type"), String::New(env, type.c_str()));
     return scope.Escape(res);
   }
+
+  napi_status toJS(napi_env env, napi_value *result) {
+    napi_escapable_handle_scope scope = nullptr;
+    napi_status status = napi_open_escapable_handle_scope(env, &scope);
+    if (status != napi_ok) {
+      return status;
+    }
+
+    napi_value res = nullptr;
+    napi_value pathVal = nullptr;
+    napi_value typeVal = nullptr;
+    const char *type = isCreated ? "create" : isDeleted ? "delete" : "update";
+
+    status = napi_create_object(env, &res);
+    if (status == napi_ok) {
+      status = napi_create_string_utf8(env, path.c_str(), path.size(), &pathVal);
+    }
+    if (status == napi_ok) {
+      status = napi_set_named_property(env, res, "path", pathVal);
+    }
+    if (status == napi_ok) {
+      status = napi_create_string_utf8(env, type, NAPI_AUTO_LENGTH, &typeVal);
+    }
+    if (status == napi_ok) {
+      status = napi_set_named_property(env, res, "type", typeVal);
+    }
+    if (status == napi_ok) {
+      status = napi_escape_handle(env, scope, res, result);
+    }
+
+    napi_close_escapable_handle_scope(env, scope);
+    return status;
+  }
 };
 
 class EventList {
