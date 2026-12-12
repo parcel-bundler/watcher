@@ -70,6 +70,11 @@ jobs:
           cache: yarn
           node-version: ${{matrix.node}}
       - run: yarn --frozen-lockfile --ignore-scripts
+      - name: Enable full RELRO for the x64 glibc prebuild
+        if: ${{ matrix.arch == 'x64' && matrix.libc == 'glibc' }}
+        shell: bash
+        run: |
+          printf 'LDFLAGS=%s\n' "${LDFLAGS:+$LDFLAGS }-Wl,-z,relro,-z,now" >> "$GITHUB_ENV"
       - run: yarn prebuild --arch ${{ matrix.arch }} -t ${{ matrix.node }}.0.0
         env:
           PREBUILD_LIBC: ${{ matrix.libc }}
