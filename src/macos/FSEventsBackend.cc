@@ -114,6 +114,20 @@ void FSEventsCallback(
       state->tree->add(paths[i], 0, isDir);
       list.create(paths[i]);
     } else if (isRemoved && !(isCreated || isModified || isRenamed)) {
+      // History (getEventsSince) is delivered sorted by path, not by event id, so a file that was
+      // deleted and created again (git checkout, rebase, stash: unlink + create) can have its removal
+      // delivered after its creation. EventList would then drop the path as created-and-deleted while
+      // the file exists with new content. Report a removal only if the path is gone.
+      struct stat file;
+      if (since && !stat(paths[i], &file) && pathExists(paths[i])) {
+        uint64_t mtime = CONVERT_TIME(file.st_mtimespec);
+        if (!state->tree->update(paths[i], mtime)) {
+          state->tree->add(paths[i], mtime, S_ISDIR(file.st_mode));
+        }
+        list.update(paths[i]);
+        continue;
+      }
+
       state->tree->remove(paths[i]);
       list.remove(paths[i]);
       if (paths[i] == watcher->mDir) {

@@ -480,6 +480,53 @@ describe('since', () => {
           });
           assert.deepEqual(res, [{type: 'delete', path: f1}]);
         });
+
+        if (backend === 'fs-events') {
+          // FSEvents replays history in batches sorted by path, not by event id, so when a file is
+          // deleted and created again (as git checkout does), its removal can be delivered after its
+          // creation. With only a few hundred files macOS coalesces each path's delete and create into
+          // one event, so this needs thousands of files to fail reliably.
+          it('should emit files that are deleted and created again', async function () {
+            this.timeout(30000);
+            let dir = getFilename();
+            let files = [];
+            for (let i = 0; i < 4000; i++) {
+              let sub = path.join(
+                dir,
+                `a${i % 4}`,
+                `b${(i >> 2) % 4}`,
+                `c${(i >> 4) % 4}`,
+              );
+              files.push(path.join(sub, `f${i}`));
+            }
+            for (let f of files) {
+              fs.mkdirpSync(path.dirname(f));
+              fs.writeFileSync(f, 'hello world');
+            }
+            await sleep(1500);
+            await watcher.writeSnapshot(tmpDir, snapshotPath, {backend});
+
+            for (let f of files) {
+              fs.unlinkSync(f);
+              fs.writeFileSync(f, 'updated');
+            }
+            await sleep(1000);
+
+            let res = await watcher.getEventsSince(tmpDir, snapshotPath, {
+              backend,
+            });
+            let types = new Map(res.map((e) => [e.path, e.type]));
+            let missing = files.filter((f) => !types.has(f));
+            let deleted = files.filter((f) => types.get(f) === 'delete');
+            assert.equal(missing.length, 0, `${missing.length} files missing`);
+            assert.equal(
+              deleted.length,
+              0,
+              `${deleted.length} files reported deleted`,
+            );
+            await fs.remove(dir);
+          });
+        }
       });
 
       describe('ignore', () => {
