@@ -112,7 +112,12 @@ void FSEventsCallback(
     // Handle unambiguous events first
     if (isCreated && !(isRemoved || isModified || isRenamed)) {
       state->tree->add(paths[i], 0, isDir);
-      list.create(paths[i]);
+      // The watched directory was created before the stream started, but
+      // FSEvents can still report it. That is not a change to emit, and it
+      // would cancel out the delete of the directory in the same batch.
+      if (paths[i] != watcher->mDir) {
+        list.create(paths[i]);
+      }
     } else if (isRemoved && !(isCreated || isModified || isRenamed)) {
       state->tree->remove(paths[i]);
       list.remove(paths[i]);
@@ -176,7 +181,9 @@ void FSEventsCallback(
         list.update(paths[i]);
       } else {
         state->tree->add(paths[i], mtime, S_ISDIR(file.st_mode));
-        list.create(paths[i]);
+        if (paths[i] != watcher->mDir) {
+          list.create(paths[i]);
+        }
       }
     }
   }

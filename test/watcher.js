@@ -246,6 +246,57 @@ describe('watcher', () => {
             await sub.unsubscribe();
           }
         });
+
+        it('should handle when the directory to watch is deleted soon after subscribing', async function () {
+          if (backend === 'watchman' || backend === 'wasm') {
+            // Watchman doesn't handle this correctly
+            return;
+          }
+
+          this.timeout(20000);
+
+          // FSEvents reports the mkdir of the watched directory, made just
+          // before subscribing, as an event on that directory. If the delete
+          // is flushed together with it, the two cancel out. A pause
+          // between rounds would hide this, as the first event after a quiet
+          // period is flushed on its own.
+          for (let i = 0; i < 10; i++) {
+            let dir = path.join(
+              fs.realpathSync(require('os').tmpdir()),
+              Math.random().toString(31).slice(2),
+            );
+            fs.mkdirpSync(dir);
+
+            let onEvents;
+            let firstEvents = new Promise((resolve) => (onEvents = resolve));
+            let sub = await watcher.subscribe(
+              dir,
+              (err, events) => {
+                if (err) {
+                  throw err;
+                }
+
+                if (events.length > 0) {
+                  onEvents(events);
+                }
+              },
+              {backend},
+            );
+
+            try {
+              await new Promise((resolve) => setTimeout(resolve, 20));
+              fs.removeSync(dir);
+
+              let res = await Promise.race([
+                firstEvents,
+                new Promise((resolve) => setTimeout(resolve, 1000)),
+              ]);
+              assert.deepEqual(res, [{type: 'delete', path: dir}]);
+            } finally {
+              await sub.unsubscribe();
+            }
+          }
+        });
       });
 
       describe('sub-files', () => {
