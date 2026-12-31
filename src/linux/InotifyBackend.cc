@@ -1,5 +1,10 @@
+#include <algorithm>
+#include <cerrno>
+#include <cstring>
 #include <memory>
 #include <poll.h>
+#include <unordered_set>
+#include <vector>
 #include <unistd.h>
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -67,14 +72,46 @@ InotifyBackend::~InotifyBackend() {
 void InotifyBackend::subscribe(WatcherRef watcher) {
   // Build a full directory tree recursively, and watch each directory.
   std::shared_ptr<DirTree> tree = getTree(watcher);
+  std::vector<std::string> directories;
 
+  // Copy paths before adding watches: removing a vanished directory from the
+  // tree below can erase entries and invalidate an iterator into the map.
   for (auto it = tree->entries.begin(); it != tree->entries.end(); it++) {
     if (it->second.isDir) {
-      bool success = watchDir(watcher, it->second.path, tree);
-      if (!success) {
-        throw WatcherError(std::string("inotify_add_watch on '") + it->second.path + std::string("' failed: ") + strerror(errno), watcher);
-      }
+      directories.push_back(it->second.path);
     }
+  }
+
+  // Watch parents first so a directory recreated during startup is observed
+  // by its parent even if its original watch raced with its deletion.
+  std::sort(directories.begin(), directories.end(), [](const std::string& left, const std::string& right) {
+    if (left.size() != right.size()) {
+      return left.size() < right.size();
+    }
+    return left < right;
+  });
+
+  try {
+    for (const auto& path : directories) {
+      if (watchDir(watcher, path, tree)) {
+        continue;
+      }
+
+      const int error = errno;
+      // A descendant can disappear after the recursive scan but before its
+      // inotify watch is installed. That is a normal filesystem race; discard
+      // its stale tree entries and keep watching the rest of the root.
+      if (error == ENOENT && path != watcher->mDir) {
+        tree->remove(path);
+        continue;
+      }
+
+      throw WatcherError(std::string("inotify_add_watch on '") + path + std::string("' failed: ") + strerror(error), watcher);
+    }
+  } catch (...) {
+    // Do not leave watches installed for a subscription that never completed.
+    removeSubscriptions(watcher);
+    throw;
   }
 }
 
@@ -91,6 +128,28 @@ bool InotifyBackend::watchDir(WatcherRef watcher, std::string path, std::shared_
   mSubscriptions.emplace(wd, sub);
 
   return true;
+}
+
+void InotifyBackend::removeSubscriptions(WatcherRef watcher) {
+  std::unordered_set<int> watchDescriptors;
+
+  for (auto it = mSubscriptions.begin(); it != mSubscriptions.end();) {
+    if (it->second->watcher.get() == watcher.get()) {
+      watchDescriptors.insert(it->first);
+      it = mSubscriptions.erase(it);
+    } else {
+      ++it;
+    }
+  }
+
+  // A watch descriptor may be shared by another watcher. Remove it from
+  // inotify only after this subscription's entries have been erased and no
+  // other subscriptions still reference the descriptor.
+  for (const int wd : watchDescriptors) {
+    if (mSubscriptions.count(wd) == 0) {
+      inotify_rm_watch(mInotify, wd);
+    }
+  }
 }
 
 void InotifyBackend::handleEvents() {
