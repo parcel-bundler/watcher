@@ -1,7 +1,7 @@
 const assert = require('assert');
 const fs = require('fs-extra');
 const path = require('path');
-const {execSync} = require('child_process');
+const {execFileSync, execSync} = require('child_process');
 const {Worker} = require('worker_threads');
 
 let watcher, watcherNative;
@@ -780,6 +780,74 @@ describe('watcher', () => {
           }
 
           assert(threw, 'did not throw');
+        });
+
+        it('should handle ENOENT for a vanished descendant during initial subscription', async () => {
+          if (process.platform !== 'linux' || backend !== 'inotify') {
+            return;
+          }
+
+          const fixture = path.join(
+            __dirname,
+            'fixtures',
+            'inotify-add-watch-enoent.c',
+          );
+          const testScript = path.join(
+            __dirname,
+            'fixtures',
+            'inotify-add-watch-enoent.js',
+          );
+          const preload = path.join(
+            require('os').tmpdir(),
+            `parcel-watcher-inotify-enoent-${process.pid}.so`,
+          );
+          const root = fs.mkdtempSync(
+            path.join(require('os').tmpdir(), 'watcher-enoent-'),
+          );
+          const healthyRoot = fs.mkdtempSync(
+            path.join(require('os').tmpdir(), 'watcher-healthy-'),
+          );
+          const missingRoot = fs.mkdtempSync(
+            path.join(require('os').tmpdir(), 'watcher-root-enoent-'),
+          );
+          const vanished = path.join(root, 'vanished');
+
+          try {
+            fs.mkdirSync(vanished);
+            execFileSync('cc', [
+              '-shared',
+              '-fPIC',
+              '-o',
+              preload,
+              fixture,
+              '-ldl',
+            ]);
+
+            const runRegression = (mode, watchedRoot, vanishedPath) => {
+              execFileSync(process.execPath, [testScript], {
+                env: {
+                  ...process.env,
+                  LD_PRELOAD: [preload, process.env.LD_PRELOAD]
+                    .filter(Boolean)
+                    .join(':'),
+                  PARCEL_WATCHER_TEST_MODE: mode,
+                  PARCEL_WATCHER_TEST_VANISH_PATH: vanishedPath,
+                  PARCEL_WATCHER_TEST_ROOT: watchedRoot,
+                  PARCEL_WATCHER_TEST_HEALTHY_ROOT: healthyRoot,
+                  PARCEL_WATCHER_TEST_MODULE: require.resolve('../'),
+                },
+                timeout: 15000,
+              });
+            };
+
+            runRegression('descendant', root, vanished);
+            runRegression('root', missingRoot, missingRoot);
+          } finally {
+            fs.removeSync(root);
+            fs.removeSync(healthyRoot);
+            fs.removeSync(missingRoot);
+            fs.removeSync(preload);
+          }
         });
 
         it('should error if the watched path is not a directory', async () => {
