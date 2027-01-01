@@ -68,10 +68,21 @@ std::shared_ptr<Backend> getBackend(std::string backend) {
   return nullptr;
 }
 
+// Guards getSharedBackends(). Backends are removed from worker and backend
+// threads while getShared runs on the JavaScript thread.
+static std::mutex& getSharedBackendsMutex() {
+  static std::mutex* m = new std::mutex();
+  return *m;
+}
+
+// Called on the JavaScript thread only.
 std::shared_ptr<Backend> Backend::getShared(std::string backend) {
-  auto found = getSharedBackends().find(backend);
-  if (found != getSharedBackends().end()) {
-    return found->second;
+  {
+    std::lock_guard<std::mutex> lock(getSharedBackendsMutex());
+    auto found = getSharedBackends().find(backend);
+    if (found != getSharedBackends().end()) {
+      return found->second;
+    }
   }
 
   auto result = getBackend(backend);
@@ -79,12 +90,17 @@ std::shared_ptr<Backend> Backend::getShared(std::string backend) {
     return getShared("default");
   }
 
+  // Not under the lock: run() waits for the backend thread, whose error path
+  // calls removeShared.
   result->run();
+
+  std::lock_guard<std::mutex> lock(getSharedBackendsMutex());
   getSharedBackends().emplace(backend, result);
   return result;
 }
 
 void removeShared(Backend *backend) {
+  std::lock_guard<std::mutex> lock(getSharedBackendsMutex());
   for (auto it = getSharedBackends().begin(); it != getSharedBackends().end(); it++) {
     if (it->second.get() == backend) {
       getSharedBackends().erase(it);
@@ -166,6 +182,16 @@ void Backend::unwatch(WatcherRef watcher) {
 }
 
 void Backend::unref() {
+  #ifndef __wasm32__
+    // On the backend's own thread (error path), dropping what may be the last
+    // reference would destroy the backend while its thread is still running
+    // code that uses it. Keep it shared instead: an idle backend is reused by
+    // the next subscribe, and removed by the next unref on another thread.
+    if (mThread.get_id() == std::this_thread::get_id()) {
+      return;
+    }
+  #endif
+
   if (mSubscriptions.size() == 0) {
     removeShared(this);
   }

@@ -59,7 +59,7 @@ private:
   std::shared_ptr<Debounce> mDebounce;
 
   std::vector<Callback>::iterator findCallback(Function callback);
-  void clearCallbacks();
+  void clearCallbacks(std::string error, bool call);
   void triggerCallbacks();
 };
 

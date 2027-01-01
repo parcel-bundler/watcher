@@ -11,6 +11,8 @@ public:
   ~WindowsBackend();
   void subscribe(WatcherRef watcher) override;
   void unsubscribe(WatcherRef watcher) override;
+  // Reads issued whose completion routine has not run yet. Backend thread only.
+  int mPendingReads = 0;
 private:
   bool mRunning;
 };

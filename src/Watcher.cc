@@ -21,8 +21,16 @@ static std::unordered_set<WatcherRef , WatcherHash, WatcherCompare>& getSharedWa
   return *sharedWatchers;
 }
 
+// Guards getSharedWatchers(). removeShared can run on a backend thread (error
+// path) while getShared runs on the JavaScript thread.
+static std::mutex& getSharedWatchersMutex() {
+  static std::mutex* m = new std::mutex();
+  return *m;
+}
+
 WatcherRef Watcher::getShared(std::string dir, std::unordered_set<std::string> ignorePaths, std::unordered_set<Glob> ignoreGlobs) {
   WatcherRef watcher = std::make_shared<Watcher>(dir, ignorePaths, ignoreGlobs);
+  std::lock_guard<std::mutex> lock(getSharedWatchersMutex());
   auto found = getSharedWatchers().find(watcher);
   if (found != getSharedWatchers().end()) {
     return *found;
@@ -33,6 +41,7 @@ WatcherRef Watcher::getShared(std::string dir, std::unordered_set<std::string> i
 }
 
 void removeShared(Watcher *watcher) {
+  std::lock_guard<std::mutex> lock(getSharedWatchersMutex());
   for (auto it = getSharedWatchers().begin(); it != getSharedWatchers().end(); it++) {
     if (it->get() == watcher) {
       getSharedWatchers().erase(it);
@@ -82,6 +91,11 @@ void Watcher::notify() {
 struct CallbackData {
   std::string error;
   std::vector<Event> events;
+  // When false, the JavaScript callback is not invoked (cleanup only).
+  bool call = true;
+  // A reference to delete on the JavaScript thread. Node-API references may
+  // only be touched on that thread, and clearCallbacks runs on other threads.
+  Napi::FunctionReference *release = nullptr;
   CallbackData(std::string error, std::vector<Event> events) : error(error), events(events) {}
 };
 
@@ -96,10 +110,20 @@ Value callbackEventsToJS(const Env &env, std::vector<Event> &events) {
 }
 
 void callJSFunction(Napi::Env env, Function jsCallback, CallbackData *data) {
+  if (env == nullptr) {
+    // The environment is shutting down. Leak the reference, if any: it cannot
+    // be deleted without an environment.
+    delete data;
+    return;
+  }
+
   HandleScope scope(env);
-  auto err = data->error.size() > 0 ? Error::New(env, data->error).Value() : env.Null();
-  auto events = callbackEventsToJS(env, data->events);
-  jsCallback.Call({err, events});
+  if (data->call) {
+    auto err = data->error.size() > 0 ? Error::New(env, data->error).Value() : env.Null();
+    auto events = callbackEventsToJS(env, data->events);
+    jsCallback.Call({err, events});
+  }
+  delete data->release;
   delete data;
 
   // Throw errors from the callback as fatal exceptions
@@ -110,14 +134,10 @@ void callJSFunction(Napi::Env env, Function jsCallback, CallbackData *data) {
   }
 }
 
+// Called from a backend thread.
 void Watcher::notifyError(std::exception &err) {
   std::unique_lock<std::mutex> lk(mMutex);
-  for (auto it = mCallbacks.begin(); it != mCallbacks.end(); it++) {
-    CallbackData *data = new CallbackData(err.what(), {});
-    it->tsfn.BlockingCall(data, callJSFunction);
-  }
-
-  clearCallbacks();
+  clearCallbacks(err.what(), true);
 }
 
 // This function is called from the debounce thread.
@@ -199,16 +219,29 @@ void Watcher::unref() {
   }
 }
 
+// Called from a libuv worker thread when subscribing fails.
 void Watcher::destroy() {
   std::unique_lock<std::mutex> lk(mMutex);
-  clearCallbacks();
+  clearCallbacks("", false);
 }
 
-// Private because it doesn't lock.
-void Watcher::clearCallbacks() {
+// Private because it doesn't lock. Not called on the JavaScript thread, so each
+// callback's reference is handed to its thread-safe function and deleted on the
+// JavaScript thread by the final call, which runs before the function is
+// finalized.
+void Watcher::clearCallbacks(std::string error, bool call) {
   for (auto it = mCallbacks.begin(); it != mCallbacks.end(); it++) {
+    CallbackData *data = new CallbackData(error, {});
+    data->call = call;
+    data->release = new Napi::FunctionReference(std::move(it->ref));
+    if (it->tsfn.BlockingCall(data, callJSFunction) != napi_ok) {
+      // The environment is shutting down; leak the reference rather than
+      // touching it off the JavaScript thread.
+      data->release->SuppressDestruct();
+      delete data->release;
+      delete data;
+    }
     it->tsfn.Release();
-    it->ref.Unref();
   }
 
   mCallbacks.clear();

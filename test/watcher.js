@@ -809,6 +809,110 @@ describe('watcher', () => {
 
           assert(threw, 'did not throw');
         });
+
+        if (backend === 'windows') {
+          // A subscription was freed while its ReadDirectoryChangesW was still
+          // pending, and its completion routine then ran on freed memory. Runs
+          // in a child process so a crash fails this test instead of mocha.
+          it('should not crash when unsubscribing while a read is pending', function () {
+            this.timeout(120000);
+            const script = `
+              const fs = require('fs');
+              const path = require('path');
+              const watcher = require(${JSON.stringify(
+                path.resolve(__dirname, '..'),
+              )});
+              const dir = ${JSON.stringify(tmpDir)};
+              (async () => {
+                const anchor = path.join(dir, 'unsub-pending-anchor');
+                fs.mkdirSync(anchor);
+                const anchorSub = await watcher.subscribe(anchor, () => {}, {backend: 'windows'});
+                for (let i = 0; i < 300; i++) {
+                  const root = path.join(dir, 'unsub-pending-' + i);
+                  fs.mkdirSync(root);
+                  const sub = await watcher.subscribe(root, () => {}, {backend: 'windows'});
+                  fs.writeFileSync(path.join(root, 'file'), 'x');
+                  await new Promise((resolve) => setTimeout(resolve, 2));
+                  await sub.unsubscribe();
+                  // Reuse the freed memory so a dangling read is noticed.
+                  const junk = [];
+                  for (let k = 0; k < 200; k++) junk.push(Buffer.alloc(1024 * 1024 + k * 64, 7));
+                }
+                await anchorSub.unsubscribe();
+              })().then(
+                () => process.exit(0),
+                (err) => { console.error(err); process.exit(2); },
+              );
+            `;
+            const res = require('child_process').spawnSync(
+              process.execPath,
+              ['-e', script],
+              {
+                encoding: 'utf8',
+              },
+            );
+            assert.equal(
+              res.status,
+              0,
+              `child exited with ${res.status} ${res.signal || ''}\n${
+                res.stderr
+              }`,
+            );
+          });
+
+          // When the watched root is deleted while events are pending, the
+          // backend thread reports an error and tears down the subscription
+          // itself. That path must neither crash nor hang.
+          it('should not crash when the watched directory is deleted under load', function () {
+            this.timeout(120000);
+            const script = `
+              const fs = require('fs');
+              const path = require('path');
+              const watcher = require(${JSON.stringify(
+                path.resolve(__dirname, '..'),
+              )});
+              const dir = ${JSON.stringify(tmpDir)};
+              (async () => {
+                const end = Date.now() + 8000;
+                let n = 0;
+                await Promise.all([0, 1, 2, 3].map(async (id) => {
+                  while (Date.now() < end) {
+                    const root = path.join(dir, 'root-delete-' + id + '-' + n++);
+                    for (let k = 0; k < 10; k++) {
+                      fs.mkdirSync(path.join(root, 'd' + k), {recursive: true});
+                      for (let j = 0; j < 30; j++) fs.writeFileSync(path.join(root, 'd' + k, 'f' + j), 'x');
+                    }
+                    const sub = await watcher.subscribe(root, () => {}, {backend: 'windows'});
+                    const churn = Promise.all(Array.from({length: 200}, (_, j) =>
+                      fs.promises.writeFile(path.join(root, 'd0', 'c' + j), 'y').catch(() => {})));
+                    await fs.promises.rm(root, {recursive: true, force: true, maxRetries: 3});
+                    await churn;
+                    await new Promise((resolve) => setTimeout(resolve, 20));
+                    await sub.unsubscribe();
+                  }
+                }));
+              })().then(
+                () => process.exit(0),
+                (err) => { console.error(err); process.exit(2); },
+              );
+            `;
+            const res = require('child_process').spawnSync(
+              process.execPath,
+              ['-e', script],
+              {
+                encoding: 'utf8',
+                timeout: 60000,
+              },
+            );
+            assert.equal(
+              res.status,
+              0,
+              `child exited with ${res.status} ${res.signal || ''}\n${
+                res.stderr
+              }`,
+            );
+          });
+        }
       });
 
       if (backend !== 'wasm') {

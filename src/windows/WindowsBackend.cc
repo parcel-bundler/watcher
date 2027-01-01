@@ -59,6 +59,14 @@ void WindowsBackend::start() {
   while (mRunning) {
     SleepEx(INFINITE, true);
   }
+
+  // Run APCs that are still queued (stop requests, completion routines of
+  // cancelled reads) so they release their Subscription references. A
+  // cancelled read completes asynchronously, so wait (bounded) for those.
+  for (int i = 0; i < 100 && mPendingReads > 0; i++) {
+    SleepEx(10, true);
+  }
+  while (SleepEx(0, true) == WAIT_IO_COMPLETION) {}
 }
 
 WindowsBackend::~WindowsBackend() {
@@ -67,7 +75,13 @@ WindowsBackend::~WindowsBackend() {
   QueueUserAPC([](__in ULONG_PTR) {}, mThread.native_handle(), (ULONG_PTR)this);
 }
 
-class Subscription: public WatcherState {
+// All Subscription I/O (ReadDirectoryChangesW, CancelIo, CloseHandle) and its
+// completion routine run on the backend thread: CancelIo only cancels I/O that
+// was issued by the calling thread, and the completion routine is an APC on the
+// thread that issued the read. While a read is pending the Subscription holds a
+// strong reference to itself (mSelf), so it cannot be freed before the
+// completion routine for that read has run.
+class Subscription: public WatcherState, public std::enable_shared_from_this<Subscription> {
 public:
   Subscription(WindowsBackend *backend, WatcherRef watcher, std::shared_ptr<DirTree> tree) {
     mRunning = true;
@@ -134,6 +148,9 @@ public:
       return;
     }
 
+    // Keep this Subscription alive until the completion routine has run.
+    mSelf = shared_from_this();
+
     // Asynchronously wait for changes.
     int success = ReadDirectoryChangesW(
       mDirectoryHandle,
@@ -146,6 +163,11 @@ public:
       &mOverlapped,
       [](DWORD errorCode, DWORD numBytes, LPOVERLAPPED overlapped) {
         auto subscription = reinterpret_cast<Subscription *>(overlapped->hEvent);
+        // Take over the reference held for this read. processEvents may issue
+        // the next read (which takes a new one); otherwise the Subscription may
+        // be freed when this routine returns, never before.
+        std::shared_ptr<Subscription> self = std::move(subscription->mSelf);
+        subscription->mBackend->mPendingReads--;
         try {
           subscription->processEvents(errorCode);
         } catch (WatcherError &err) {
@@ -155,8 +177,10 @@ public:
     );
 
     if (!success) {
+      mSelf = nullptr;
       throw WatcherError("Failed to read changes", mWatcher);
     }
+    mBackend->mPendingReads++;
   }
 
   void processEvents(DWORD errorCode) {
@@ -250,6 +274,7 @@ public:
 
 private:
   WindowsBackend *mBackend;
+  std::shared_ptr<Subscription> mSelf;
   std::shared_ptr<Watcher> mWatcher;
   std::shared_ptr<DirTree> mTree;
   bool mRunning;
@@ -265,18 +290,41 @@ void WindowsBackend::subscribe(WatcherRef watcher) {
   auto sub = std::make_shared<Subscription>(this, watcher, getTree(watcher, false));
   watcher->state = sub;
 
-  // Queue polling for this subscription in the correct thread.
+  // Queue polling for this subscription in the correct thread. The APC owns a
+  // reference, so the Subscription outlives an unsubscribe that races it.
+  auto ref = new std::shared_ptr<Subscription>(sub);
   bool success = QueueUserAPC([](__in ULONG_PTR ptr) {
-    Subscription *sub = (Subscription *)ptr;
-    sub->run();
-  }, mThread.native_handle(), (ULONG_PTR)sub.get());
+    auto ref = (std::shared_ptr<Subscription> *)ptr;
+    (*ref)->run();
+    delete ref;
+  }, mThread.native_handle(), (ULONG_PTR)ref);
 
   if (!success) {
+    delete ref;
+    watcher->state = nullptr;
     throw std::runtime_error("Unable to queue APC");
   }
 }
 
-// This function is called by Backend::unwatch which takes a lock on mMutex
+// This function is called by Backend::unwatch which takes a lock on mMutex.
+// It runs on a libuv worker thread (or the backend thread on the error path),
+// so the subscription is stopped on the backend thread, where its read was issued.
 void WindowsBackend::unsubscribe(WatcherRef watcher) {
+  auto sub = std::static_pointer_cast<Subscription>(watcher->state);
   watcher->state = nullptr;
+  if (!sub) {
+    return;
+  }
+
+  auto ref = new std::shared_ptr<Subscription>(sub);
+  bool success = QueueUserAPC([](__in ULONG_PTR ptr) {
+    auto ref = (std::shared_ptr<Subscription> *)ptr;
+    (*ref)->stop();
+    delete ref;
+  }, mThread.native_handle(), (ULONG_PTR)ref);
+
+  if (!success) {
+    // The backend thread is gone, so no read is pending on it any more.
+    delete ref;
+  }
 }
